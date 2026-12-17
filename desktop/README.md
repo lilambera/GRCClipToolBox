@@ -19,6 +19,22 @@ copy config.json.example config.json
 python main.py
 ```
 
+## 更新 Python 依赖
+
+在运行或打包桌面端的同一个 Python 环境中执行：
+
+```powershell
+cd desktop
+python -m pip install --upgrade -r requirements.txt
+python -m pip check
+```
+
+`yt-dlp[default]` 包含 YouTube 下载所需的 EJS 等默认组件。Python 3.10
+可用的最新 yt-dlp 是 `2026.10.21`；更新版本需要 Python 3.11+，建议新建环境时使用
+Python 3.11 或更高版本。pip 会根据当前 Python 版本选择兼容的发行版。
+
+更新 Python 包或本地 `ffmpeg/`、`deno/` 后，已有 exe 需要重新打包才能使用新依赖。
+
 ## 准备 ffmpeg 与 deno
 
 体积较大，未纳入 Git。可手动放置，或运行：

@@ -4,13 +4,16 @@ import re
 import time
 import random
 import tempfile
+import threading
 import shutil
-import subprocess
-import sys
+from pathlib import Path
 import traceback
 import winreg
 from datetime import datetime
 
+from bilibili_download import (is_bilibili_url, bilibili_options, download_bilibili_video,
+                                _output_paths, _take_downloaded_file)
+from media_output import FFmpegProgress, Profile, save_media
 from paths import deno_bin, ffmpeg_bin
 
 DELAY_MIN = 1.0
@@ -113,7 +116,12 @@ def _apply_cookie(ydl_opts, cookie_path):
     if not cookie_path or not os.path.isfile(cookie_path):
         return dict(ydl_opts), None
     temp = tempfile.NamedTemporaryFile(delete=False, suffix=".txt")
-    shutil.copy2(cookie_path, temp.name)
+    temp.close()
+    try:
+        shutil.copy2(cookie_path, temp.name)
+    except OSError:
+        _cleanup(temp.name)
+        raise
     ydl_opts = dict(ydl_opts)
     ydl_opts["cookiefile"] = temp.name
     return ydl_opts, temp.name
@@ -206,181 +214,211 @@ def get_channel_videos(channel_url, start_date, end_date=None,
 
     return videos
 
+class _SingleVideoDL(yt_dlp.YoutubeDL):
+    def __init__(self, opts, hook=None):
+        super().__init__(opts)
+        self.hook = hook
+        self.finish_monitor = None
+        if hook:
+            self.add_progress_hook(self.forward_progress)
+
+    def forward_progress(self, event):
+        if event["status"] == "finished" and self.finish_monitor:
+            self.finish_monitor()
+        self.hook(event)
+
+    def dl(self, name, info, subtitle=False, test=False):
+        from yt_dlp.downloader import FFmpegFD, get_suitable_downloader
+
+        if (not self.hook or subtitle or test or
+                get_suitable_downloader(info.copy(), self.params, to_stdout=name == "-") is not FFmpegFD):
+            return super().dl(name, info, subtitle, test)
+
+        start = info.get("section_start") or 0
+        end = info.get("section_end") or info.get("duration") or 0
+        stage = "下载片段" if start or info.get("section_end") else "下载视频"
+        progress = FFmpegProgress(stage, max(0, end - start), self.hook)
+        progress.update()
+        with tempfile.TemporaryDirectory(prefix="clipbox-progress-") as folder:
+            path = Path(folder) / "progress.txt"
+            path.touch()
+            options = dict(info.get("downloader_options") or {})
+            options["ffmpeg_args_out"] = [*(options.get("ffmpeg_args_out") or []),
+                                          "-nostats", "-progress", str(path)]
+            stop = threading.Event()
+
+            def monitor():
+                # Only deliver complete lines, including the final block before finished.
+                with path.open("rb") as stream:
+                    pending = b""
+                    while True:
+                        done = stop.wait(0.25)
+                        lines = (pending + stream.read()).split(b"\n")
+                        pending = lines.pop()
+                        for line in lines:
+                            progress.feed(line.decode("utf-8", errors="replace"))
+                        if done:
+                            return
+
+            reader = threading.Thread(target=monitor, daemon=True)
+
+            def finish():
+                stop.set()
+                reader.join()
+                self.finish_monitor = None
+
+            reader.start()
+            self.finish_monitor = finish
+            try:
+                return super().dl(name, dict(info, downloader_options=options), subtitle, test)
+            finally:
+                if self.finish_monitor:
+                    finish()
+
+    def process_ie_result(self, ie_result, download=True, extra_info=None):
+        if ie_result.get("_type") in ("playlist", "multi_video"):
+            raise ValueError("请使用单个视频链接，频道请切换到批量下载")
+        return super().process_ie_result(ie_result, download, extra_info)
+
+
+def _video_options(url, log, bili):
+    site = bilibili_options(url) if bili else dict(proxy=_resolve_proxy(), remote_components=["ejs:github"])
+    return _common_ydl_opts(log, noplaylist=True, logger=_YtdlpLogger(log), **site)
+
+
+def _stream_key(f):
+    return tuple(f.get(k) for k in ("format_id", "ext", "width", "height", "fps", "vcodec", "acodec"))
+
+
+def list_formats(url, cookie_path=None, log=print):
+    opts, tmp = _apply_cookie(_video_options(url, log, is_bilibili_url(url)), cookie_path)
+    try:
+        with _SingleVideoDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+        formats = info.get("formats") or [info]
+        audio = any(f.get("vcodec") == "none" and f.get("acodec") not in (None, "none")
+                    and not f.get("has_drm") for f in formats)
+        rows = []
+        for f in reversed(formats):
+            fid = str(f.get("format_id") or "")
+            codec = f.get("vcodec")
+            if codec == "none" or f.get("has_drm") or not fid:
+                continue
+            ext = f.get("ext", "?")
+            selector = "bv*"
+            sound = f.get("acodec") or "音轨未知"
+            if sound == "none":
+                sound = "无音频"
+                if audio:
+                    preferred = {"mp4": "m4a", "webm": "webm"}.get(ext)
+                    selector += f"+(ba[ext={preferred}]/ba)" if preferred else "+ba"
+                    sound = "自动配音轨"
+            size = f.get("filesize") or f.get("filesize_approx")
+            resolution = f.get("resolution") or str(f.get("height") or "?") + "p"
+            label = f"{resolution}  {f.get('fps') or '?'}fps  {ext}  {codec or '?'}  {sound}  #{fid}"
+            if size:
+                label += f"  ≈{size / 1048576:.0f} MiB"
+            rows.append((label, (_stream_key(f), selector)))
+        if not rows:
+            raise ValueError("没有可用视频格式，请检查链接或 Cookie")
+        return rows
+    finally:
+        _cleanup(tmp)
+
+
 # 单个视频下载
-def download_video(video_url, output_dir,
-                   time_start=None, time_end=None,
-                   cookie_path=None, log=print, progress_hook=None):
+def download_video(video_url, output_dir, time_start=None, time_end=None,
+                   cookie_path=None, log=print, progress_hook=None,
+                   selection=None, profile=None):
+    download = download_bilibili_video if is_bilibili_url(video_url) else _download_single
+    return download(video_url, output_dir, time_start, time_end, cookie_path,
+                    log, progress_hook, selection, profile)
 
-    from bilibili_download import download_bilibili_video, is_bilibili_url
-    use_bilibili = is_bilibili_url(video_url)
 
-    # 启动时打印路径信息，方便排查
-    log(f"[调试] DENO路径  = {_DENO_PATH}  存在={os.path.isfile(_DENO_PATH)}")
-    log(f"[调试] FFMPEG路径= {_FFMPEG_PATH}  存在={os.path.isfile(_FFMPEG_PATH)}")
-    _setup_ytdlp_ffmpeg()
-    pp_ok, fd_ok = _ytdlp_ffmpeg_status()
-    log(f"[调试] yt-dlp识别ffmpeg={pp_ok}, 分段下载可用={fd_ok}")
-    if (time_start or time_end) and not fd_ok:
-        log("❌ yt-dlp 未识别到 ffmpeg，无法使用时间段下载")
-        return False, ""
+def _download_single(video_url, output_dir, time_start, time_end, cookie_path,
+                     log, progress_hook, selection, profile, bili=False):
+    hook = progress_hook or (lambda event: None)
+    profile = profile or Profile()
+    work = tmp = source = None
+    try:
+        hook(dict(status="stage", text="正在解析视频"))
+        opts = _video_options(video_url, log, bili)
+        # 启动时打印路径信息，方便排查
+        log(f"[调试] DENO路径  = {_DENO_PATH}  存在={os.path.isfile(_DENO_PATH)}")
+        log(f"[调试] FFMPEG路径= {_FFMPEG_PATH}  存在={os.path.isfile(_FFMPEG_PATH)}")
+        pp_ok, fd_ok = _ytdlp_ffmpeg_status()
+        log(f"[调试] yt-dlp识别ffmpeg={pp_ok}, 分段下载可用={fd_ok}")
+        if (time_start or time_end) and not fd_ok:
+            raise RuntimeError("yt-dlp 未识别到 ffmpeg，无法使用时间段下载")
 
-    custom_name = os.path.splitext(output_dir)[1]
-    save_dir = os.path.dirname(os.path.abspath(output_dir)) if custom_name else output_dir
-    os.makedirs(save_dir or ".", exist_ok=True)
-
-    if use_bilibili:
-        downloaded = download_bilibili_video(
-            video_url,
-            output_dir,
-            time_start=time_start,
-            time_end=time_end,
-            cookie_path=cookie_path,
-            log=log,
-            progress_hook=progress_hook,
-        )
-        if not downloaded:
-            return False, ""
-        temp_path, final_path = downloaded
-        tmp_c2 = None
-    else:
-        # 基本信息获取
-        info_opts = _common_ydl_opts(
-            log,
-            quiet=False,
-            no_warnings=False,
-            skip_download=True,
-            remote_components=["ejs:github"],
-            logger=_YtdlpLogger(log),
-        )
-        info_opts, tmp_c = _apply_cookie(info_opts, cookie_path)
-        title = "video"
-        upload_date = ""
-        try:
-            log("▶ 正在获取视频信息…")
-            with yt_dlp.YoutubeDL(info_opts) as ydl:
-                info = ydl.extract_info(video_url, download=False)
-                title = info.get("title", "video")
-                upload_date = info.get("upload_date", "")
-            log(f"  标题: {title}")
-        except Exception as e:
-            log(f"❌ 获取视频信息失败: {e}")
-            log(traceback.format_exc())
-            return False, ""
-        finally:
-            _cleanup(tmp_c)
-
-        if custom_name:
-            name = os.path.splitext(os.path.basename(output_dir))[0]
-        else:
-            name = "".join(c if c.isalnum() or c in " -_" else "_" for c in title)
-            if upload_date and len(upload_date) == 8:
-                name = datetime.strptime(upload_date, "%Y%m%d").strftime("%m_%d_") + name
-        temp_path  = os.path.join(save_dir, f"{name}_temp.mp4")
-        final_path = os.path.join(save_dir, f"{name}.mp4")
-        log(f"[调试] 临时文件  = {temp_path}")
-        log(f"[调试] 输出文件  = {final_path}")
-
-        is_nico = "nicovideo.jp" in video_url or "nico.ms" in video_url
-
-        if is_nico:
+        folder, _ = _output_paths(output_dir, None, None)
+        folder.mkdir(parents=True, exist_ok=True)
+        work = Path(tempfile.mkdtemp(prefix="clipbox-", dir=folder))
+        if bili or "nicovideo.jp" in video_url or "nico.ms" in video_url:
             fmt = "bestvideo+bestaudio/best"
         else:
             fmt = "bestvideo[ext=mp4][protocol!*=m3u8]+bestaudio[ext=m4a][protocol!*=m3u8]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
 
-        ydl_opts = _common_ydl_opts(
-            log,
-            format=fmt,
-            outtmpl=temp_path,
-            quiet=False,
-            no_warnings=False,
-            noprogress=False,
-            progress_with_newline=True,
-            remote_components=["ejs:github"],
-            logger=_YtdlpLogger(log, progress_callback=progress_hook),
-        )
+        def postprocess(event):
+            if event["status"] == "started" and event["postprocessor"] == "Merger":
+                hook(dict(status="stage", text="正在合并音视频"))
 
+        if selection:
+            key, spec = selection
+
+            def select_format(ctx):
+                available = [f for f in ctx["formats"] if not f.get("has_drm") and
+                             (f.get("vcodec") == "none" or _stream_key(f) == key)]
+                selected = list(ydl.build_format_selector(spec)(dict(ctx, formats=available)))
+                if not selected:
+                    raise ValueError("所选格式或配套音轨已不可用，请重新解析格式")
+                return selected
+
+            fmt = select_format
+        opts.update(format=fmt, noprogress=True,
+                    postprocessor_hooks=[postprocess],
+                    outtmpl=str(work).replace("%", "%%") + "/source.%(ext)s")
         # 时间区间裁剪：使用 yt-dlp 原生的 download_ranges，保持最高画质
-        need_trim = False
         if time_start or time_end:
             from yt_dlp.utils import download_range_func
             start_sec = _hms_to_sec(time_start) if time_start else 0
-            end_sec   = _hms_to_sec(time_end) if time_end else float('inf')
-            ydl_opts["download_ranges"] = download_range_func(None, [(start_sec, end_sec)])
-            ydl_opts["force_keyframes_at_cuts"] = True
-            need_trim = True
-            # ffmpeg 下载分段时需要代理和 UA 才能连接 Google 视频服务器
-            ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-            proxy = _resolve_proxy()
-            ydl_opts["external_downloader_args"] = {
-                "ffmpeg_i": ["-user_agent", ua, "-http_proxy", proxy],
-            }
+            end_sec = _hms_to_sec(time_end) if time_end else float("inf")
+            if end_sec <= start_sec:
+                raise ValueError("结束时间必须晚于开始时间")
+            opts["download_ranges"] = download_range_func(None, [(start_sec, end_sec)])
+            # 分段下载只复制，避免 yt-dlp 在进度监控外先做一次转码。
+            opts["force_keyframes_at_cuts"] = False
+            if not bili:
+                # ffmpeg 下载分段时需要代理和 UA 才能连接 Google 视频服务器
+                ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+                opts["external_downloader_args"] = {
+                    "ffmpeg_i": ["-user_agent", ua, "-http_proxy", opts["proxy"]],
+                }
             log(f"  时间区间: {time_start or '开头'} → {time_end or '结尾'}")
+            hook(dict(status="stage", text="正在下载片段"))
 
-        # 全局代理设置，让 yt-dlp 本身的下载也走代理
-        proxy = _resolve_proxy()
-        ydl_opts["proxy"] = proxy
-        log(f"  使用代理: {proxy}")
-
-        if progress_hook:
-            ydl_opts["progress_hooks"] = [progress_hook]
-
-        ydl_opts, tmp_c2 = _apply_cookie(ydl_opts, cookie_path)
-
-    # 下载
-    try:
-        if not use_bilibili:
-            log(f"▶ 开始下载: {title}")
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                ydl.download([video_url])
-        log("  下载完成，正在检测编码…")
-
-        # 检测视频编码
-        ffprobe_path = _FFMPEG_PATH.replace("ffmpeg.exe", "ffprobe.exe")
-        probe = subprocess.run(
-            [ffprobe_path, "-v", "error", "-select_streams", "v:0",
-             "-show_entries", "stream=codec_name",
-             "-of", "default=noprint_wrappers=1:nokey=1", temp_path],
-            capture_output=True, text=True, encoding="utf-8",
-            creationflags=subprocess.CREATE_NO_WINDOW
-        )
-        codec = probe.stdout.strip().lower()
-        log(f"  视频编码: {codec}")
-
-        if codec not in ("h264", "avc", "avc1"):
-            log(f"  编码为 {codec}，正在转换为H.264 …")
-            result = subprocess.run(
-                [_FFMPEG_PATH, "-y", "-i", temp_path,
-                 "-c:v", "libx264", "-crf", "18", "-preset", "fast",
-                 "-c:a", "aac", "-b:a", "192k",
-                 "-movflags", "+faststart", final_path],
-                capture_output=True, text=True, encoding="utf-8",
-                creationflags=subprocess.CREATE_NO_WINDOW
-            )
-        else:
-            log("  编码为 H.264，开始封装…")
-            result = subprocess.run(
-                [_FFMPEG_PATH, "-y", "-i", temp_path,
-                 "-c", "copy", "-movflags", "+faststart", final_path],
-                capture_output=True, text=True, encoding="utf-8",
-                creationflags=subprocess.CREATE_NO_WINDOW
-            )
-
-        if result.returncode != 0:
-            log(f"❌ ffmpeg处理失败，返回码: {result.returncode}")
-            log(f"   stderr: {result.stderr}")
-            return False, ""
-
-        log(f"✅ 完成: {final_path}")
-        return True, final_path
-
-    except Exception as e:
-        log(f"❌ 下载/处理出错: {e}")
-        log(traceback.format_exc())
+        opts, tmp = _apply_cookie(opts, cookie_path)
+        with _SingleVideoDL(opts, hook) as ydl:
+            info = ydl.extract_info(video_url, download=True)
+        source = _take_downloaded_file(info, work)
+        _, name = _output_paths(output_dir, info.get("title"), info.get("upload_date"))
+        final = save_media(source, folder / name, profile, log, hook, cut=bool(time_start or time_end))
+        _cleanup(source)
+        return True, final
+    except Exception as exc:
+        log(f"❌ 下载或处理失败 {exc}")
+        if source:
+            log(f"已保留源文件，可用「本地转码」直接重试：{source}")
+        elif work and any(work.iterdir()):
+            log(f"下载未完成，文件位于 {work}")
         return False, ""
-
     finally:
-        _cleanup(tmp_c2)
-        _cleanup(temp_path)
+        _cleanup(tmp)
+        if work:
+            try:
+                work.rmdir()
+            except OSError:
+                pass
 
 
 class _YtdlpLogger:

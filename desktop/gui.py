@@ -1,18 +1,21 @@
 import os
 import threading
+import time
 import json
 import tkinter as tk
 import tempfile
 from datetime import datetime
 from tkinter import ttk, filedialog, messagebox
 import webbrowser
-import sys
+from workspace_ui import Workspace, panel, tool_grid, file_row, log_panel, FONT, MUTED, LINK, OUTPUT_BG, OUTPUT_FG
 
 from addSubtitle import burn_subtitles
 from AssToTxt import extract_ass_text
 from YTTxtReformat import reformat_text
 from TimeStamps import ass_timestamps
-from YTdownload import get_channel_videos, download_video
+from YTdownload import get_channel_videos, download_video, list_formats
+from media_output import (AUDIO_CODECS, BITRATES, ENGINES, LOSSY_AUDIO, VIDEO_CODECS,
+                          Profile, available_engines, clock, encoder_candidates, engine_choices, save_media)
 from CookiesGain import get_bilibili_cookies, get_youtube_cookies
 from whisperLocal import whisper_trans
 from paths import get_app_dir, get_resource_dir
@@ -28,14 +31,18 @@ def load_config():
             return {}
     return {}
 
-def save_config(config):
+def save_config(config, *, video_engines=None):
+    if video_engines is None:
+        video_engines = load_config().get("video_engines")
+    if video_engines is not None:
+        config = {**config, "video_engines": video_engines}
     try:
         with open(CONFIG_FILE, "w", encoding="utf-8") as f:
             json.dump(config, f, indent=4)
     except:
         pass
 
-def addSubtitle_gui(parent):
+def addSubtitle_gui(parent, btn):
     var_input    = tk.StringVar()
     var_sub      = tk.StringVar()
     var_output   = tk.StringVar()
@@ -45,19 +52,10 @@ def addSubtitle_gui(parent):
     var_crf      = tk.IntVar(value=23)
     var_abitrate = tk.StringVar(value="192k")
 
-    pad = dict(padx=12, pady=5)
 
-    #文件选择
-    frame_files = ttk.LabelFrame(parent, text="文件选择", padding=10)
-    frame_files.grid(row=0, column=0, sticky="ew", **pad)
-
-    def make_row(parent, row, label, var, browse_fn):
-        ttk.Label(parent, text=label, width=8, anchor="e").grid(
-            row=row, column=0, sticky="e", padx=(0, 6))
-        ttk.Entry(parent, textvariable=var, width=58).grid(
-            row=row, column=1, sticky="ew")
-        ttk.Button(parent, text="浏览…", command=browse_fn, width=7).grid(
-            row=row, column=2, padx=(6, 0))
+    parent.columnconfigure(0, weight=1)
+    #文件与路径
+    frame_files = panel(parent, "文件与路径", 0)
 
     def browse_input():
         path = filedialog.askopenfilename(
@@ -101,55 +99,34 @@ def addSubtitle_gui(parent):
             config["work_dir"] = path
             save_config(config)
 
-    make_row(frame_files, 0, "输入视频", var_input,   browse_input)
-    make_row(frame_files, 1, "字幕文件", var_sub,     browse_sub)
-    make_row(frame_files, 2, "输出路径", var_output,  browse_output)
-    make_row(frame_files, 3, "工作目录", var_workdir, browse_workdir)
-    ttk.Label(frame_files, text="工作目录用于临时存放文件，必须为纯英文路径，所占空间大于视频本身",
-              foreground="gray").grid(row=4, column=1, sticky="w", pady=(0,4))
+    file_row(frame_files, 0, "输入视频", var_input,   browse_input)
+    file_row(frame_files, 1, "字幕文件", var_sub,     browse_sub)
+    file_row(frame_files, 2, "输出路径", var_output,  browse_output)
+    file_row(frame_files, 3, "工作目录", var_workdir, browse_workdir)
+    ttk.Label(frame_files, text="请使用纯英文工作目录，确保可用空间大于视频大小。",
+              foreground=MUTED).grid(row=4, column=1, sticky="w", pady=(0,4))
 
     #编码参数
-    frame_param = ttk.LabelFrame(parent, text="编码参数", padding=10)
-    frame_param.grid(row=1, column=0, sticky="ew", **pad)
+    frame_param = panel(parent, "编码参数", 1)
 
-    ttk.Label(frame_param, text="CRF:").grid(
+    ttk.Label(frame_param, text="画质 (CRF)").grid(
         row=0, column=0, sticky="w")
     ttk.Spinbox(frame_param, from_=0, to=51, textvariable=var_crf,
                 width=6).grid(row=0, column=1, sticky="w", padx=8)
 
-    ttk.Label(frame_param, text="音频码率:").grid(
+    ttk.Label(frame_param, text="音频码率").grid(
         row=0, column=2, sticky="w", padx=(20, 0))
     ttk.Combobox(frame_param, textvariable=var_abitrate,
                  values=["128k", "192k", "256k", "320k"],
                  width=7, state="readonly").grid(
         row=0, column=3, sticky="w", padx=8)
 
+    ttk.Label(frame_param, text="CRF 越低，画质越高，文件越大。", foreground=MUTED).grid(
+        row=0, column=4, padx=(12, 0))
+
     #日志输出
-    frame_log = ttk.LabelFrame(parent, text="运行日志", padding=10)
-    frame_log.grid(row=2, column=0, sticky="nsew", **pad)
+    _, append_log = log_panel(parent, 2)
 
-    log_text = tk.Text(
-        frame_log, width=82, height=20, wrap="word",
-        bg="#1e1e1e", fg="#d4d4d4",
-        font=("Consolas", 9), state="disabled"
-    )
-    scrollbar = ttk.Scrollbar(frame_log, orient="vertical", command=log_text.yview)
-    log_text.configure(yscrollcommand=scrollbar.set)
-    log_text.grid(row=0, column=0, sticky="nsew")
-    scrollbar.grid(row=0, column=1, sticky="ns")
-
-    def append_log(msg):
-        parent.after(0, _append_log, msg)
-
-    def _append_log(msg):
-        log_text.configure(state="normal")
-        log_text.insert("end", msg + "\n")
-        log_text.see("end")
-        log_text.configure(state="disabled")
-
-    #烤录执行方式
-    btn = ttk.Button(parent, text="▶  开始烧录")
-    btn.grid(row=3, column=0, pady=12)
 
     def start():
         inp = var_input.get().strip()
@@ -183,7 +160,7 @@ def addSubtitle_gui(parent):
         threading.Thread(target=task, daemon=True).start()
 
     def on_done(success, out_path):
-        btn.configure(state="normal", text="▶  开始烧录")
+        btn.configure(state="normal", text="开始烧录")
         if success:
             if messagebox.askyesno("完成", f"烧录完成！\n\n{out_path}\n\n是否打开所在文件夹？"):
                 os.startfile(os.path.dirname(os.path.abspath(out_path)))
@@ -192,19 +169,10 @@ def addSubtitle_gui(parent):
 
     btn.configure(command=start)
 
-def assExtract_gui(parent):
-    parent.pack(fill="x", padx=12, pady=5)
+def assExtract_gui(parent, btn):
     parent.columnconfigure(1, weight=1)
     var_input  = tk.StringVar()
     var_output = tk.StringVar()
-
-    def make_row(row, label, var, browse_fn):
-        ttk.Label(parent, text=label, width=8, anchor="e").grid(
-            row=row, column=0, sticky="e", padx=(0, 6))
-        ttk.Entry(parent, textvariable=var, width=52).grid(
-            row=row, column=1, sticky="ew")
-        ttk.Button(parent, text="浏览…", command=browse_fn, width=7).grid(
-            row=row, column=2, padx=(6, 0))
 
     def browse_input():
         path = filedialog.askopenfilename(
@@ -226,11 +194,9 @@ def assExtract_gui(parent):
         if path:
             var_output.set(path)
 
-    make_row(0, "ASS 文件", var_input,  browse_input)
-    make_row(1, "输出路径", var_output, browse_output)
+    file_row(parent, 0, "ASS 文件", var_input,  browse_input)
+    file_row(parent, 1, "输出路径", var_output, browse_output)
 
-    btn = ttk.Button(parent, text="▶  开始提取")
-    btn.grid(row=2, column=0, columnspan=3, pady=(10, 2))
 
     def start():
         inp = var_input.get().strip()
@@ -243,7 +209,7 @@ def assExtract_gui(parent):
         btn.configure(state="disabled", text="处理中…")
 
         def on_done(out_path, count):
-            btn.configure(state="normal", text="▶  开始提取")
+            btn.configure(state="normal", text="开始提取")
             if messagebox.askyesno("完成", f"提取完成，共 {count} 行\n\n{out_path}\n\n是否打开所在文件夹？"):
                 os.startfile(os.path.dirname(os.path.abspath(out_path)))
 
@@ -252,26 +218,17 @@ def assExtract_gui(parent):
                 out_path, count = extract_ass_text(inp, out)
                 parent.after(0, on_done, out_path, count)
             except Exception as e:
-                parent.after(0, lambda: btn.configure(state="normal", text="▶  开始提取"))
-                parent.after(0, lambda: messagebox.showerror("错误", f"提取失败：{e}"))
+                parent.after(0, lambda: btn.configure(state="normal", text="开始提取"))
+                parent.after(0, messagebox.showerror, "错误", f"提取失败：{e}")
         threading.Thread(target=task, daemon=True).start()
 
     btn.configure(command=start)
 
-def txtTransform_gui(parent):
+def txtTransform_gui(parent, btn):
     var_input  = tk.StringVar()
     var_output = tk.StringVar()
 
-    parent.pack(fill="x", padx=12, pady=5)
     parent.columnconfigure(1, weight=1)
-
-    def make_row(row, label, var, browse_fn):
-        ttk.Label(parent, text=label, width=8, anchor="e").grid(
-            row=row, column=0, sticky="e", padx=(0, 6))
-        ttk.Entry(parent, textvariable=var, width=52).grid(
-            row=row, column=1, sticky="ew")
-        ttk.Button(parent, text="浏览…", command=browse_fn, width=7).grid(
-            row=row, column=2, padx=(6, 0))
 
     def browse_input():
         path = filedialog.askopenfilename(
@@ -290,12 +247,9 @@ def txtTransform_gui(parent):
         if path:
             var_output.set(path)
 
-    make_row(0, "输入文件", var_input,  browse_input)
-    make_row(1, "输出路径", var_output, browse_output)
-    ttk.Label(parent, foreground="gray").grid(row=2, column=1, sticky="w", pady=(0, 4))
+    file_row(parent, 0, "输入文件", var_input,  browse_input)
+    file_row(parent, 1, "输出路径", var_output, browse_output)
 
-    btn = ttk.Button(parent, text="▶  开始转换")
-    btn.grid(row=3, column=0, columnspan=3, pady=(6, 2))
 
     def start():
         inp = var_input.get().strip()
@@ -311,7 +265,7 @@ def txtTransform_gui(parent):
         btn.configure(state="disabled", text="处理中…")
 
         def on_done(out_path, count):
-            btn.configure(state="normal", text="▶  开始转换")
+            btn.configure(state="normal", text="开始转换")
             if messagebox.askyesno("完成", f"转换完成，共 {count} 行\n\n{out_path}\n\n是否打开所在文件夹？"):
                 os.startfile(os.path.dirname(os.path.abspath(out_path)))
 
@@ -323,19 +277,18 @@ def txtTransform_gui(parent):
 
     btn.configure(command=start)
 
-def timestamps_gui(parent):
+def timestamps_gui(parent, btn):
     var_input       = tk.StringVar()
     var_start_after = tk.StringVar()
 
-    parent.pack(fill="x", padx=12, pady=5)
     parent.columnconfigure(1, weight=1)
 
-    # 文件选择行
-    ttk.Label(parent, text="ASS 文件", width=10, anchor="e").grid(
+    # 文件与路径行
+    ttk.Label(parent, text="ASS 文件", width=10, anchor="w").grid(
         row=0, column=0, sticky="e", padx=(0, 6))
-    ttk.Entry(parent, textvariable=var_input, width=50).grid(
+    ttk.Entry(parent, textvariable=var_input, width=24).grid(
         row=0, column=1, sticky="ew")
-    ttk.Button(parent, text="浏览…", width=7,
+    ttk.Button(parent, text="浏览", width=7,
                command=lambda: var_input.set(
                    filedialog.askopenfilename(
                        title="选择 ASS 字幕文件",
@@ -344,24 +297,28 @@ def timestamps_gui(parent):
                )).grid(row=0, column=2, padx=(6, 0))
 
     # 起始过滤行
-    ttk.Label(parent, text="起始过滤", width=10, anchor="e").grid(
+    ttk.Label(parent, text="起始过滤", width=10, anchor="w").grid(
         row=1, column=0, sticky="e", padx=(0, 6))
     ttk.Entry(parent, textvariable=var_start_after, width=16).grid(
-        row=1, column=1, sticky="w")
-    ttk.Label(parent, text="格式：00:01:30.0，留空则提取全部",
-              foreground="gray").grid(row=2, column=1, sticky="w", pady=(0, 4))
+        row=1, column=1, sticky="w", pady=10)
+    ttk.Label(parent, text="例如 00:01:30.0，留空提取全部",
+              foreground=MUTED).grid(row=2, column=1, columnspan=2, sticky="w", pady=(0, 8))
 
-    btn = ttk.Button(parent, text="▶  开始提取")
-    btn.grid(row=3, column=0, columnspan=3, pady=(4, 6))
 
     # 结果文本框 + 复制按钮
     result_frame = ttk.Frame(parent)
-    result_frame.grid(row=4, column=0, columnspan=3, sticky="ew")
+    parent.rowconfigure(4, weight=1)
+    result_frame.grid(row=4, column=0, columnspan=3, sticky="nsew")
+    result_frame.rowconfigure(0, weight=1)
     result_frame.columnconfigure(0, weight=1)
 
-    result_text = tk.Text(result_frame, height=4, wrap="word",bg="#1e1e1e", fg="#d4d4d4",
-                          font=("Consolas", 9), state="disabled")
-    result_text.grid(row=0, column=0, sticky="ew")
+    result_text = tk.Text(result_frame, width=1, height=6, wrap="word", bg=OUTPUT_BG, fg=OUTPUT_FG,
+                          relief="flat", padx=12, pady=9,
+                          font=(FONT, 7), state="disabled")
+    result_text.grid(row=0, column=0, sticky="nsew")
+    scroll = ttk.Scrollbar(result_frame, command=result_text.yview)
+    scroll.grid(row=0, column=1, sticky="ns")
+    result_text.configure(yscrollcommand=scroll.set)
 
     def copy_result():
         content = result_text.get("1.0", "end").strip()
@@ -370,7 +327,7 @@ def timestamps_gui(parent):
             parent.clipboard_append(content)
 
     ttk.Button(result_frame, text="复制", width=6,
-               command=copy_result).grid(row=0, column=1, padx=(6, 0), sticky="n")
+               command=copy_result).grid(row=0, column=2, padx=(6, 0), sticky="n")
 
     def start():
         inp = var_input.get().strip()
@@ -386,7 +343,7 @@ def timestamps_gui(parent):
         btn.configure(state="disabled", text="处理中…")
 
         def on_done(result, count):
-            btn.configure(state="normal", text="▶  开始提取")
+            btn.configure(state="normal", text="开始提取")
             result_text.configure(state="normal")
             result_text.delete("1.0", "end")
             result_text.insert("end", result)
@@ -400,46 +357,49 @@ def timestamps_gui(parent):
 
     btn.configure(command=start)
 
-def ytDownload_gui(parent):
+def ytDownload_gui(parent, btn):
     config = load_config()
-    pad = dict(padx=12, pady=5)
 
     parent.columnconfigure(0, weight=1)
 
     #下载模式
-    frame_mode = ttk.LabelFrame(parent, text="下载模式", padding=10)
-    frame_mode.grid(row=0, column=0, sticky="ew", **pad)
+    frame_mode = panel(parent, "下载模式", 0)
     var_mode = tk.StringVar(value="single")
 
     def on_mode_change():
         is_single = var_mode.get() == "single"
-        for w in (ent_d_start, ent_d_end):
-            w.configure(state="disabled" if is_single else "normal")
+        if is_single:
+            frame_date.master.grid_remove()
+            url_label.configure(text="视频链接")
+        else:
+            frame_date.master.grid()
+            url_label.configure(text="列表链接")
+        parent.event_generate("<<ContentChanged>>", when="tail")
 
     ttk.Radiobutton(frame_mode, text="单个视频",
                     variable=var_mode, value="single",
                     command=on_mode_change).grid(row=0, column=0, sticky="w", padx=(0, 30))
-    ttk.Radiobutton(frame_mode, text="批量频道（注意要用对应视频/直播列表的URL）",
+    ttk.Radiobutton(frame_mode, text="YouTube 频道批量下载",
                     variable=var_mode, value="channel",
-                    command=on_mode_change).grid(row=0, column=1, sticky="w",padx=(50, 0))
+                    command=on_mode_change).grid(row=0, column=1, sticky="w",padx=(0, 0))
 
     # URL
-    frame_url = ttk.LabelFrame(parent, text="URL", padding=10)
-    frame_url.grid(row=1, column=0, sticky="ew", **pad)
+    frame_url = ttk.Frame(frame_mode)
+    frame_url.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+    frame_mode.columnconfigure(2, weight=1)
     frame_url.columnconfigure(1, weight=1)
 
     var_url = tk.StringVar()
-    ttk.Label(frame_url, text="URL", width=14).grid(
-        row=0, column=0, sticky="e")
-    ttk.Entry(frame_url, textvariable=var_url, width=72).grid(
-        row=0, column=1, sticky="w")
+    url_label = ttk.Label(frame_url, text="视频链接", width=10)
+    url_label.grid(row=0, column=0, sticky="w")
+    ttk.Entry(frame_url, textvariable=var_url, width=24).grid(
+        row=0, column=1, sticky="ew")
 
     #时间区间切片
-    frame_time = ttk.LabelFrame(parent, text="视频时间区间（全为 0 则下载完整视频）", padding=10)
-    frame_time.grid(row=2, column=0, sticky="ew", **pad)
+    frame_time = panel(parent, "截取片段", 1)
 
     def make_hms(parent):
-        vars_ = [tk.IntVar(value=0) for _ in range(3)]
+        vars_ = [tk.StringVar(value="0") for _ in range(3)]
         frm = ttk.Frame(parent)
         for i, (var, mx) in enumerate(zip(vars_, (99, 59, 59))):
             if i:
@@ -448,59 +408,70 @@ def ytDownload_gui(parent):
         return frm, vars_
 
     def hms_str(vars_):
-        try:
-            h, m, s = (int(v.get()) for v in vars_)
-        except (tk.TclError, ValueError):
-            return None
+        values = [v.get().strip() for v in vars_]
+        if not all(value.isdecimal() for value in values):
+            raise ValueError
+        h, m, s = map(int, values)
+        if not (0 <= h <= 99 and 0 <= m < 60 and 0 <= s < 60):
+            raise ValueError
         if h == m == s == 0:
             return None
         return f"{h:02d}:{m:02d}:{s:02d}"
 
-    ttk.Label(frame_time, text="开始时间", width=10, anchor="e").grid(
+    ttk.Label(frame_time, text="开始时间", width=8, anchor="w").grid(
         row=0, column=0, sticky="e", padx=(0, 6))
     frm_t_start, var_t_start = make_hms(frame_time)
     frm_t_start.grid(row=0, column=1, sticky="w")
 
-    ttk.Label(frame_time, text="结束时间", width=10, anchor="e").grid(
+    ttk.Label(frame_time, text="结束时间", width=8, anchor="w").grid(
         row=0, column=2, sticky="e", padx=(24, 6))
     frm_t_end, var_t_end = make_hms(frame_time)
     frm_t_end.grid(row=0, column=3, sticky="w")
-    ttk.Label(frame_time, text="时 : 分 : 秒", foreground="gray").grid(
+    ttk.Label(frame_time, text="时分秒", foreground=MUTED).grid(
         row=0, column=4, sticky="w", padx=(8, 0))
 
     #频道日期区间
-    frame_date = ttk.LabelFrame(parent, text="频道日期区间（批量模式专用）", padding=10)
-    frame_date.grid(row=3, column=0, sticky="ew", **pad)
+    frame_date = panel(parent, "频道日期范围", 2)
 
     var_d_start = tk.StringVar()
     var_d_end   = tk.StringVar()
 
-    ttk.Label(frame_date, text="开始日期", width=10, anchor="e").grid(
+    ttk.Label(frame_date, text="开始日期", width=8, anchor="w").grid(
         row=0, column=0, sticky="e", padx=(0, 6))
-    ent_d_start = ttk.Entry(frame_date, textvariable=var_d_start, width=12, state="disabled")
+    ent_d_start = ttk.Entry(frame_date, textvariable=var_d_start, width=12)
     ent_d_start.grid(row=0, column=1, sticky="w")
-    ttk.Label(frame_date, text="格式：YYYY-MM-DD", foreground="gray").grid(
+    ttk.Label(frame_date, text="YYYY-MM-DD", foreground=MUTED).grid(
         row=0, column=2, sticky="w", padx=(6, 24))
 
-    ttk.Label(frame_date, text="结束日期", width=10, anchor="e").grid(
+    ttk.Label(frame_date, text="结束日期", width=8, anchor="w").grid(
         row=0, column=3, sticky="e", padx=(0, 6))
-    ent_d_end = ttk.Entry(frame_date, textvariable=var_d_end, width=12, state="disabled")
+    ent_d_end = ttk.Entry(frame_date, textvariable=var_d_end, width=12)
     ent_d_end.grid(row=0, column=4, sticky="w")
-    ttk.Label(frame_date, text="留空默认当天", foreground="gray").grid(
+    ttk.Label(frame_date, text="默认今天", foreground=MUTED).grid(
         row=0, column=5, sticky="w", padx=(6, 0))
 
+    ttk.Label(frame_date, text="请使用频道的视频或直播列表链接。", foreground=MUTED).grid(
+        row=1, column=0, columnspan=6, sticky="w", pady=(8, 0))
+
+    pair = ttk.Frame(parent, style="Page.TFrame")
+    pair.grid(row=3, column=0, sticky="ew")
+    pair.columnconfigure((0, 1), weight=1, uniform="download")
+    settings = panel(pair, "下载格式与输出", 0)
+    settings.master.grid_configure(padx=(0, 6))
+
     #保存位置
-    frame_path = ttk.LabelFrame(parent, text="保存位置", padding=10)
-    frame_path.grid(row=4, column=0, sticky="ew", **pad)
+    frame_path = panel(pair, "保存位置", 0)
+    frame_path.master.grid_configure(column=1, padx=(6, 0))
     frame_path.columnconfigure(1, weight=1)
 
     var_save_dir = tk.StringVar(value=config.get("yt_save_dir", ""))
 
     def browse_save():
         if var_mode.get() == "single":
+            ext = get_profile().suggested_extension() or ".mp4"
             path = filedialog.asksaveasfilename(
-                title="保存视频文件", defaultextension=".mp4",
-                filetypes=[("MP4 文件", "*.mp4"), ("所有文件", "*.*")])
+                title="保存视频文件（实际扩展名按输出格式确定，同名自动编号）", defaultextension=ext,
+                filetypes=[("视频文件", "*" + ext), ("所有文件", "*.*")])
         else:
             path = filedialog.askdirectory(title="选择保存目录")
         if path:
@@ -508,17 +479,12 @@ def ytDownload_gui(parent):
             config["yt_save_dir"] = path
             save_config(config)
 
-    ttk.Label(frame_path, text="输出路径", width=8, anchor="e").grid(
-        row=0, column=0, sticky="e", padx=(0, 6))
-    ttk.Entry(frame_path, textvariable=var_save_dir, width=58).grid(
-        row=0, column=1, sticky="ew")
-    ttk.Button(frame_path, text="浏览…", command=browse_save, width=7).grid(
-        row=0, column=2, padx=(6, 0))
+    file_row(frame_path, 0, "输出路径", var_save_dir, browse_save)
 
     #Cookie
-    frame_cookie = ttk.LabelFrame(parent, text="Cookie", padding=10)
-    frame_cookie.grid(row=5, column=0, sticky="ew", **pad)
-    frame_cookie.columnconfigure(2, weight=1)
+    frame_cookie = ttk.Frame(frame_path)
+    frame_cookie.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+    frame_cookie.columnconfigure(1, weight=1)
 
     def cookie_key(site):
         return "bili_cookie_path" if site == "bilibili" else "yt_cookie_path"
@@ -575,90 +541,360 @@ def ytDownload_gui(parent):
             config["cookie_site"] = site
             save_config(config)
 
-    ttk.Checkbutton(frame_cookie, text="使用 Cookie 文件",
+    ttk.Checkbutton(frame_cookie, text="使用 Cookie 文件", style="Cookie.TCheckbutton",
                     variable=var_use_cookie,
                     command=on_cookie_toggle).grid(
-        row=0, column=0, sticky="w", padx=(0, 10))
+        row=0, column=0, columnspan=3, sticky="w")
+    ttk.Label(frame_cookie, text="站点", width=10).grid(row=1, column=0, sticky="w")
     cmb_cookie_site = ttk.Combobox(
         frame_cookie, textvariable=var_cookie_site,
         values=["youtube", "bilibili"], width=10, state="readonly",
     )
-    cmb_cookie_site.grid(row=0, column=1, sticky="w", padx=(0, 8))
+    cmb_cookie_site.grid(row=1, column=1, columnspan=2, sticky="ew", pady=7)
     cmb_cookie_site.bind("<<ComboboxSelected>>", on_cookie_site)
-    ent_cookie = ttk.Entry(frame_cookie, textvariable=var_cookie_path, width=42,
+    ttk.Label(frame_cookie, text="Cookie 路径", width=10).grid(row=2, column=0, sticky="w")
+    ent_cookie = ttk.Entry(frame_cookie, textvariable=var_cookie_path, width=15,
                            state="normal" if var_use_cookie.get() else "disabled")
-    ent_cookie.grid(row=0, column=2, sticky="ew")
-    btn_cookie = ttk.Button(frame_cookie, text="浏览…", command=browse_cookie, width=7,
+    ent_cookie.grid(row=2, column=1, sticky="ew")
+    btn_cookie = ttk.Button(frame_cookie, text="浏览", command=browse_cookie, width=7,
                             state="normal" if var_use_cookie.get() else "disabled")
-    btn_cookie.grid(row=0, column=3, padx=(6, 0))
+    btn_cookie.grid(row=2, column=2, padx=(10, 0))
+
+    # 下载格式与输出
+    settings.columnconfigure(1, weight=1)
+    auto = ("自动选择画质与音轨", None)
+    choices = [auto]
+
+    def size_source_menu():
+        # 展开的列表可覆盖两张卡片，显示编码、分辨率和格式 ID。
+        extra = pair.winfo_rootx() + pair.winfo_width() - source.winfo_rootx() - source.winfo_width()
+        ttk.Style(source).configure("Source.TCombobox", postoffset=(0, 0, max(0, extra), 0))
+
+    source = ttk.Combobox(settings, state="readonly", width=20, values=[auto[0]],
+                          style="Source.TCombobox", postcommand=size_source_menu)
+    source.current(0)
+    ttk.Label(settings, text="视频源", width=6).grid(row=0, column=0, sticky="w")
+    source.grid(row=0, column=1, sticky="ew")
+    inspect = ttk.Button(settings, text="解析格式", width=10)
+    inspect.grid(row=0, column=2, padx=(8, 0))
+    local = ttk.Button(settings, text="本地转码", width=10)
+    local.grid(row=3, column=2, sticky="e", pady=(8, 0))
+
+    def option_row(row, fields):
+        frame = ttk.Frame(settings)
+        frame.grid(row=row, column=0, columnspan=3, sticky="ew", pady=(7, 0))
+        controls = []
+        for col, (title, values, width) in enumerate(fields):
+            gap = (8 if col else 0, 0)
+            frame.columnconfigure(col, weight=1)
+            ttk.Label(frame, text=title).grid(row=0, column=col, sticky="w", padx=gap, pady=(0, 3))
+            box = ttk.Combobox(frame, values=values, state="readonly", width=width)
+            box.grid(row=1, column=col, sticky="ew", padx=gap)
+            if values:
+                box.current(0)
+            controls.append(box)
+        return controls
+
+    video, audio, bitrate = option_row(1, [
+        ("视频编码", list(VIDEO_CODECS.values()), 8),
+        ("音频编码", list(AUDIO_CODECS.values()), 8),
+        ("音频码率 (kbps)", ["自动", *BITRATES[1:]], 8)])
+    engine, quality, speed = option_row(2, [
+        ("编码器", [], 15), ("画质值", list(range(14, 33)), 4),
+        ("速度", ["很快", "快速", "均衡", "慢速"], 6)])
+    quality.set("18")
+    speed.current(1)
+    engine_keys = ()
+    detected = {}
+    scan = None
+    preferred = config.get("video_engines")
+    if not isinstance(preferred, dict):
+        preferred = {}
+
+    def video_key():
+        return tuple(VIDEO_CODECS)[video.current()]
+
+    def audio_key():
+        return tuple(AUDIO_CODECS)[audio.current()]
+
+    def get_profile():
+        codec = video_key()
+        if codec == "copy":
+            engines = ()
+        else:
+            selected = engine_keys[engine.current()]
+            engines = (detected.get(codec) or encoder_candidates(codec)) if selected == "auto" else (selected,)
+        return Profile(video=codec, audio=audio_key(), bitrate=BITRATES[bitrate.current()],
+                       engines=engines, quality=int(quality.get()), speed=speed.current())
+
+    def remember_engine(event):
+        preferred[video_key()] = engine_keys[engine.current()]
+        save_config(load_config(), video_engines=preferred)
+
+    locked = []
+
+    def sync_actions():
+        btn.configure(state="disabled" if busy else "normal")
+        if not busy:
+            for widget in locked:
+                widget.state(["!disabled"])
+            locked.clear()
+            return
+        if scan is not None:
+            scan.set()
+        pending = [frame_mode, frame_time, frame_date, settings, frame_path]
+        while pending:
+            widget = pending.pop()
+            pending.extend(widget.winfo_children())
+            if isinstance(widget, (ttk.Button, ttk.Entry, ttk.Checkbutton, ttk.Radiobutton)):
+                if widget.instate(["!disabled"]):
+                    widget.state(["disabled"])
+                    locked.append(widget)
+
+    def refresh_output(event=None):
+        nonlocal engine_keys
+        codec = video_key()
+        copy = codec == "copy"
+        for box in (quality, speed):
+            box.configure(state="disabled" if copy else "readonly")
+        choice = preferred.get(codec, "auto")
+        saved = (choice,) if choice in encoder_candidates(codec) else ()
+        engine_keys = () if copy else engine_choices(detected.get(codec, saved))
+        engine.configure(values=[ENGINES[key] for key in engine_keys])
+        if copy:
+            engine.configure(state="disabled")
+            engine.set("无需编码")
+        else:
+            engine.configure(state="readonly")
+            engine.current(engine_keys.index(choice) if choice in engine_keys else 0)
+
+    def detect_engines():
+        nonlocal scan
+        if scan is not None:
+            scan.set()
+        scan = cancelled = threading.Event()
+        codec = video_key()
+
+        def receive(found, error):
+            if cancelled.is_set():
+                return
+            if error:
+                append_log(error)
+                return
+            detected[codec] = found
+            if codec != video_key():
+                return
+            if engine_keys == engine_choices(found):
+                return
+            previous = engine_keys
+            refresh_output()
+            # Tk snapshots the values when posting the list. Refresh only a still-open popup.
+            call = engine.tk.call
+            popup = call("ttk::combobox::PopdownWindow", engine)
+            if call("winfo", "ismapped", popup):
+                listing = f"{popup}.f.l"
+                rows = call(listing, "curselection")
+                highlighted = previous[int(rows[0])] if rows else None
+                call("ttk::combobox::ConfigureListbox", engine)
+                if highlighted is not None:
+                    call(listing, "selection", "clear", 0, "end")
+                    if highlighted in engine_keys:
+                        index = engine_keys.index(highlighted)
+                        call(listing, "selection", "set", index)
+                        call(listing, "activate", index)
+                        call(listing, "see", index)
+                engine.after_idle(call, "ttk::combobox::PlacePopdown", engine, popup)
+
+        def detect():
+            try:
+                found = available_engines(codec, cancelled)
+            except OSError as exc:
+                parent.after(0, receive, (), str(exc))
+            else:
+                parent.after(0, receive, found, "")
+
+        threading.Thread(target=detect, daemon=True).start()
+
+    def refresh_bitrate(event):
+        enabled = audio_key() in LOSSY_AUDIO
+        if not enabled:
+            bitrate.current(0)
+        bitrate.configure(state="readonly" if enabled else "disabled")
+
+    engine.configure(postcommand=detect_engines)
+    engine.bind("<<ComboboxSelected>>", remember_engine)
+    video.bind("<<ComboboxSelected>>", refresh_output)
+    audio.bind("<<ComboboxSelected>>", refresh_bitrate)
 
     #运行日志
-    frame_log = ttk.LabelFrame(parent, text="运行日志", padding=10)
-    frame_log.grid(row=6, column=0, sticky="nsew", **pad)
-    frame_log.columnconfigure(0, weight=1)
-    frame_log.rowconfigure(0, weight=1)
+    frame_log, append_log = log_panel(parent, 4)
+    # 运行日志卡片内，标题下方、日志正文上方。
+    monitor = ttk.Frame(frame_log.master)
+    monitor.pack(before=frame_log, fill="x", pady=(0, 8))
+    bar = ttk.Progressbar(monitor, maximum=100)
+    bar.pack(fill="x")
+    status = ttk.Label(monitor, text="等待任务开始", foreground=LINK, wraplength=595)
+    status.pack(anchor="w", pady=(3, 0))
+    timer = ttk.Label(monitor, foreground=MUTED)
+    timer.pack(anchor="w")
+    started = last_change = 0
+    last_position = tick_id = None
+    busy = False
 
-    log_text = tk.Text(
-        frame_log, width=82, height=6, wrap="word",
-        bg="#1e1e1e", fg="#d4d4d4",
-        font=("Consolas", 9), state="disabled"
-    )
-    scrollbar = ttk.Scrollbar(frame_log, orient="vertical", command=log_text.yview)
-    log_text.configure(yscrollcommand=scrollbar.set)
-    log_text.grid(row=0, column=0, sticky="nsew")
-    scrollbar.grid(row=0, column=1, sticky="ns")
+    def progress(text, percent=None, position=None):
+        nonlocal last_change, last_position
+        if position != last_position:
+            last_change = time.monotonic()
+            last_position = position
+        status.configure(text=text)
+        if percent is None:
+            if str(bar["mode"]) != "indeterminate":
+                bar.configure(mode="indeterminate")
+                bar.start()
+        else:
+            bar.stop()
+            bar.configure(mode="determinate", value=min(100, percent))
 
-    # 进度覆盖行
-    var_progress = tk.StringVar(value="")
-    ttk.Label(frame_log, textvariable=var_progress,
-              foreground="#4ec9b0", font=("Consolas", 9)).grid(
-        row=1, column=0, sticky="w", pady=(2, 0))
+    def tick():
+        nonlocal tick_id
+        now = time.monotonic()
+        warning = "   ⚠ 60 秒无进展，仍在等待 FFmpeg" if (
+            last_position is not None and now - last_change >= 60) else ""
+        timer.configure(text=f"已用时 {clock(now - started)}{warning}")
+        tick_id = parent.after(1000, tick)
 
-    def append_log(msg):
-        parent.after(0, _append_log, msg)
+    def query_key():
+        cookie = var_cookie_path.get().strip() if var_use_cookie.get() else None
+        return var_url.get().strip(), cookie, var_mode.get()
 
-    def _append_log(msg):
-        log_text.configure(state="normal")
-        log_text.insert("end", msg + "\n")
-        log_text.see("end")
-        log_text.configure(state="disabled")
+    active_query = query_key()
+
+    def reset_formats():
+        choices[:] = [auto]
+        source.configure(values=[auto[0]])
+        source.current(0)
+        single = var_mode.get() == "single"
+        source.configure(state="readonly" if single else "disabled")
+        inspect.configure(state="normal" if single and not busy else "disabled")
+
+    def inputs_changed(*_):
+        nonlocal active_query
+        key = query_key()
+        if key != active_query:
+            active_query = key
+            reset_formats()
+
+    for var in (var_url, var_mode, var_cookie_path, var_use_cookie):
+        var.trace_add("write", inputs_changed)
+
+    def set_busy(active, text, percent=0):
+        nonlocal busy, started
+        busy = active
+        btn.configure(text="处理中…" if active else "开始下载")
+        sync_actions()
+        progress(text, None if active else percent)
+        if active:
+            started = time.monotonic()
+            tick()
+        else:
+            parent.after_cancel(tick_id)
+            timer.configure(text=f"已用时 {clock(time.monotonic() - started)}")
+
+    def query():
+        key = query_key()
+        if not key[0]:
+            messagebox.showwarning("缺少参数", "请粘贴视频链接")
+            return
+        index = source.current()
+        selected = choices[index][1] if index >= 0 else None
+        set_busy(True, "正在解析可用格式")
+
+        def finish(rows, error):
+            if key != query_key():
+                set_busy(False, "链接或 Cookie 已变更，请重新解析")
+            elif error:
+                append_log(error)
+                set_busy(False, "解析失败，请查看日志")
+            else:
+                choices[:] = [auto, *rows]
+                source.configure(values=[label for label, _ in choices])
+                match = next((i for i, (_, value) in enumerate(choices) if value == selected), None)
+                if index < 0 or match is None:
+                    source.set("请重新选择视频源")
+                    set_busy(False, "原视频源已不可用，请重新选择视频源。")
+                else:
+                    source.current(match)
+                    set_busy(False, f"找到 {len(rows)} 个视频源，展开「视频源」选择。大小仅表示所列流。")
+
+        def task():
+            try:
+                rows = list_formats(key[0], key[1], append_log)
+                parent.after(0, finish, rows, "")
+            except Exception as exc:
+                parent.after(0, finish, [], str(exc) or "解析失败")
+
+        threading.Thread(target=task, daemon=True).start()
+
+    inspect.configure(command=query)
 
     def make_progress_hook():
-        import re
-        _ANSI_RE = re.compile(r'\x1b\[[0-9;]*m')
-        last_log_pct = [0]  # 用列表避免 nonlocal
-
-        def _clean(s):
-            """去除 ANSI 转义码"""
-            if not isinstance(s, str):
-                return str(s)
-            return _ANSI_RE.sub('', s)
+        last_update = 0
+        last_log_pct = 0
 
         def hook(d):
+            nonlocal last_update, last_log_pct
             if d["status"] == "downloading":
-                pct   = _clean(d.get("_percent_str", "N/A"))
-                speed = _clean(d.get("_speed_str",   "N/A"))
-                eta   = _clean(d.get("_eta_str",     "N/A"))
-                parent.after(0, var_progress.set,
-                             f"下载中: {pct}  速度: {speed}  预计剩余: {eta}")
+                now = time.monotonic()
+                if now - last_update < 0.2:
+                    return
+                last_update = now
+                info = d.get("info_dict") or {}
+                stream = "音频" if info.get("vcodec") == "none" else "视频"
+                total = d.get("total_bytes") or d.get("total_bytes_estimate")
+                pct = 100 * (d.get("downloaded_bytes") or 0) / total if total else None
+                rate = (d.get("speed") or 0) / 1048576
+                label = f"{pct:.1f}%" if pct is not None else ""
+                text = f"下载{stream}  {label}   {rate:.2f} MiB/s   剩余 {clock(d.get('eta'))}"
+                parent.after(0, progress, text, pct)
                 # 每隔 10% 在日志中输出一次进度
-                try:
-                    cur_pct = float(pct.strip().replace("%", ""))
-                    if cur_pct - last_log_pct[0] >= 10:
-                        last_log_pct[0] = cur_pct
-                        append_log(f"  进度: {pct}  速度: {speed}  剩余: {eta}")
-                except (ValueError, TypeError):
-                    pass
+                if pct is not None and pct - last_log_pct >= 10:
+                    last_log_pct = pct
+                    append_log(text)
             elif d["status"] == "finished":
-                last_log_pct[0] = 0
-                parent.after(0, var_progress.set, "")
-                size = _clean(str(d.get('_total_bytes_str', d.get('total_bytes', 'N/A'))))
-                append_log(f"  文件下载完成，大小: {size}")
+                last_update = last_log_pct = 0
+                append_log(f"文件下载完成，大小 {d.get('_total_bytes_str', '未知')}")
+                parent.after(0, progress, "下载流完成，等待后续处理")
+            elif d["status"] in ("processing", "stage"):
+                parent.after(0, progress, d["text"], d.get("percent"), d.get("position"))
         return hook
 
-    #开始按钮
-    btn = ttk.Button(parent, text="▶  开始下载")
-    btn.grid(row=7, column=0, pady=(4,4))
+    def convert_local():
+        profile = get_profile()
+        if profile.original:
+            messagebox.showinfo("本地转码", "视频和音频均保持原始，无需处理。")
+            return
+        filename = filedialog.askopenfilename(title="选择已下载的源文件（保留原件）")
+        if not filename:
+            return
+        ext = profile.suggested_extension() or os.path.splitext(filename)[1] or ".mp4"
+        dest = filedialog.asksaveasfilename(title="另存为（实际扩展名按音视频编码确定）", defaultextension=ext,
+                                           initialdir=os.path.dirname(filename),
+                                           filetypes=[("视频文件", "*" + ext)])
+        if not dest:
+            return
+        set_busy(True, "准备处理本地视频")
+
+        def task():
+            try:
+                path = save_media(filename, os.path.splitext(dest)[0], profile, append_log, make_progress_hook())
+                parent.after(0, on_done_single, True, path)
+            except Exception as exc:
+                append_log(f"处理失败，已保留原件。{exc}")
+                parent.after(0, on_done_single, False, "")
+
+        threading.Thread(target=task, daemon=True).start()
+
+    local.configure(command=convert_local)
 
     def start():
         url         = var_url.get().strip()
@@ -669,8 +905,15 @@ def ytDownload_gui(parent):
             config["cookie_site"] = var_cookie_site.get()
             config["use_cookie"] = True
             save_config(config)
-        t_start     = hms_str(var_t_start)
-        t_end       = hms_str(var_t_end)
+        try:
+            t_start = hms_str(var_t_start)
+            t_end = hms_str(var_t_end)
+        except ValueError:
+            messagebox.showwarning("截取片段", "小时请输入 0–99 的整数，分钟和秒请输入 0–59 的整数。")
+            return
+        if t_start and t_end and t_end <= t_start:
+            messagebox.showwarning("截取片段", "结束时间必须晚于开始时间。")
+            return
 
         if not url:
             messagebox.showwarning("缺少参数", "请粘贴视频或频道 URL！")
@@ -678,26 +921,21 @@ def ytDownload_gui(parent):
         if not save_dir:
             messagebox.showwarning("缺少参数", "请选择保存位置！")
             return
-        if var_mode.get() != "single" and os.path.splitext(save_dir)[1]:
+        single = var_mode.get() == "single"
+        if single and source.current() < 0:
+            messagebox.showwarning("视频源", "请重新选择视频源。")
+            return
+        if not single and not os.path.isdir(save_dir) and os.path.splitext(save_dir)[1]:
             save_dir = os.path.dirname(os.path.abspath(save_dir)) or "."
+        options = dict(output_dir=save_dir, time_start=t_start, time_end=t_end,
+                       cookie_path=cookie_path, log=append_log, profile=get_profile(),
+                       selection=choices[source.current()][1] if single else None)
+        if single:
+            set_busy(True, "正在准备下载")
 
-        btn.configure(state="disabled", text="处理中…")
-        var_progress.set("")
-
-        if var_mode.get() == "single":
             def task():
-                success, out_path = download_video(
-                    video_url=url,
-                    output_dir=save_dir,
-                    time_start=t_start,
-                    time_end=t_end,
-                    cookie_path=cookie_path,
-                    log=append_log,
-                    progress_hook=make_progress_hook()
-                )
-                parent.after(0, on_done_single, success, out_path)
-
-            threading.Thread(target=task, daemon=True).start()
+                result = download_video(url, progress_hook=make_progress_hook(), **options)
+                parent.after(0, on_done_single, *result)
 
         else:  # channel
             d_start_str = var_d_start.get().strip()
@@ -705,72 +943,67 @@ def ytDownload_gui(parent):
 
             if not d_start_str:
                 messagebox.showwarning("缺少参数", "批量模式请填写开始日期！")
-                btn.configure(state="normal", text="▶  开始下载")
                 return
 
             try:
                 start_date = datetime.strptime(d_start_str, "%Y-%m-%d")
             except ValueError:
                 messagebox.showerror("日期格式错误", "开始日期格式应为 YYYY-MM-DD")
-                btn.configure(state="normal", text="▶  开始下载")
                 return
 
             try:
                 end_date = datetime.strptime(d_end_str, "%Y-%m-%d") if d_end_str else None
             except ValueError:
                 messagebox.showerror("日期格式错误", "结束日期格式应为 YYYY-MM-DD")
-                btn.configure(state="normal", text="▶  开始下载")
                 return
+
+            set_busy(True, "正在获取频道列表")
 
             def task():
                 append_log(f"▶ 开始抓取频道: {url}")
-                videos = get_channel_videos(url, start_date, end_date, cookie_path=cookie_path,log=append_log)
+                try:
+                    videos = get_channel_videos(url, start_date, end_date, cookie_path=cookie_path, log=append_log)
+                except Exception as exc:
+                    append_log(str(exc))
+                    parent.after(0, set_busy, False, "频道查询失败")
+                    return
 
                 if not videos:
                     append_log("未找到符合条件的视频。")
-                    parent.after(0, btn.configure,
-                                 {"state": "normal", "text": "▶  开始下载"})
+                    parent.after(0, set_busy, False, "没有可下载的视频")
                     return
 
                 append_log(f"共找到 {len(videos)} 个视频，开始依次下载…")
                 ok = 0
                 for i, v in enumerate(videos, 1):
                     append_log(f"\n[{i}/{len(videos)}] {v['title']}")
-                    success, _ = download_video(
-                        video_url=v["url"],
-                        output_dir=save_dir,
-                        time_start=t_start,
-                        time_end=t_end,
-                        cookie_path=cookie_path,
-                        log=append_log,
-                        progress_hook=make_progress_hook()
-                    )
+                    success, _ = download_video(v["url"], progress_hook=make_progress_hook(), **options)
                     if success:
                         ok += 1
 
                 append_log(f"\n✅ 全部完成：{ok}/{len(videos)} 个视频下载成功。")
                 parent.after(0, on_done_channel, ok, len(videos), save_dir)
 
-            threading.Thread(target=task, daemon=True).start()
+        threading.Thread(target=task, daemon=True).start()
 
     def on_done_single(success, out_path):
-        var_progress.set("")
-        btn.configure(state="normal", text="▶  开始下载")
+        set_busy(False, "处理完成" if success else "处理失败，请查看日志", 100 if success else 0)
         if success:
-            if messagebox.askyesno("完成", f"下载完成！\n\n{out_path}\n\n是否打开所在文件夹？"):
+            if messagebox.askyesno("完成", f"处理完成！\n\n{out_path}\n\n是否打开所在文件夹？"):
                 os.startfile(os.path.dirname(os.path.abspath(out_path)))
         else:
-            messagebox.showerror("失败", "下载失败，请查看日志。")
+            messagebox.showerror("失败", "处理失败，请查看日志。")
 
     def on_done_channel(ok, total, save_dir):
-        var_progress.set("")
-        btn.configure(state="normal", text="▶  开始下载")
-        if messagebox.askyesno("完成", f"批量下载完成！\n成功 {ok}/{total} 个\n\n是否打开保存目录？"):
+        set_busy(False, f"批量任务结束，成功 {ok}/{total}", 100)
+        if messagebox.askyesno("完成", f"批量处理完成！\n成功 {ok}/{total} 个\n\n是否打开保存目录？"):
             os.startfile(os.path.abspath(save_dir))
 
     btn.configure(command=start)
+    frame_date.master.grid_remove()
+    refresh_output()
 
-def cookiesGain_gui(parent):
+def cookiesGain_gui(parent, btn):
     config = load_config()
     if "bili_cookie_path" not in config and "bilibili" in os.path.basename(config.get("yt_cookie_path", "")).lower():
         config["bili_cookie_path"] = config.get("yt_cookie_path", "")
@@ -795,18 +1028,17 @@ def cookiesGain_gui(parent):
     var_output = tk.StringVar(value=default_cookie_path(cookie_site))
     shown_site = [cookie_site]
 
-    parent.pack(fill="x", padx=12, pady=5)
-    parent.columnconfigure(2, weight=1)
+    parent.columnconfigure(1, weight=1)
 
-    ttk.Label(parent, text="站点", width=8, anchor="e").grid(row=0, column=0, sticky="e", padx=(0, 6))
+    ttk.Label(parent, text="站点", width=10, anchor="w").grid(row=0, column=0, sticky="e", padx=(0, 6))
     cmb_site = ttk.Combobox(
         parent, textvariable=var_site,
         values=["youtube", "bilibili"], width=12, state="readonly",
     )
-    cmb_site.grid(row=0, column=1, sticky="w")
+    cmb_site.grid(row=0, column=1, sticky="w", pady=(0, 10))
 
-    ttk.Label(parent, text="输出路径", width=8, anchor="e").grid(row=1, column=0, sticky="e", padx=(0, 6))
-    ttk.Entry(parent, textvariable=var_output, width=52).grid(row=1, column=1, columnspan=2, sticky="ew")
+    ttk.Label(parent, text="输出路径", width=10, anchor="w").grid(row=1, column=0, sticky="e", padx=(0, 6))
+    ttk.Entry(parent, textvariable=var_output, width=24).grid(row=1, column=1, columnspan=2, sticky="ew")
 
     def refresh_cookie_hint():
         if var_site.get() == "bilibili":
@@ -841,13 +1073,12 @@ def cookiesGain_gui(parent):
             save_config(config)
 
     cmb_site.bind("<<ComboboxSelected>>", on_site)
-    ttk.Button(parent, text="浏览…", width=7, command=browse_output).grid(row=1, column=3, padx=(6, 0))
-    lbl_hint = ttk.Label(parent, text="", foreground="gray")
-    lbl_hint.grid(row=2, column=1, columnspan=3, sticky="w")
+    ttk.Button(parent, text="浏览", width=7, command=browse_output).grid(row=1, column=3, padx=(6, 0))
+    lbl_hint = ttk.Label(parent, text="", foreground=MUTED, wraplength=330, justify="left")
+    parent.rowconfigure(2, minsize=54)
+    lbl_hint.grid(row=2, column=0, columnspan=4, sticky="nw", pady=(10, 0))
     refresh_cookie_hint()
 
-    btn = ttk.Button(parent, text="▶  获取 Cookie")
-    btn.grid(row=3, column=0, columnspan=4, pady=(4, 2))
 
     def start():
         out = var_output.get().strip()
@@ -872,38 +1103,28 @@ def cookiesGain_gui(parent):
             parent.after(0, on_done, out_path)
 
         def on_done(out_path):
-            btn.configure(state="normal", text="▶  获取 Cookie")
+            btn.configure(state="normal", text="获取 Cookie")
             if messagebox.askyesno("完成", f"Cookie 已保存！\n\n{out_path}\n\n是否打开所在文件夹？"):
                 os.startfile(os.path.dirname(os.path.abspath(out_path)))
 
         def on_fail(message):
-            btn.configure(state="normal", text="▶  获取 Cookie")
+            btn.configure(state="normal", text="获取 Cookie")
             messagebox.showerror("失败", message)
 
         threading.Thread(target=task, daemon=True).start()
 
     btn.configure(command=start)
 
-def whisper_gui(parent):
+def whisper_gui(parent, btn_run):
     config = load_config()
 
     parent.columnconfigure(0, weight=1)
-    pad = dict(padx=12, pady=5)
 
     #模型选择
-    model_select = ttk.LabelFrame(parent, text="whisper模型", padding=10)
-    model_select.grid(row=0, column=0, sticky="ew", **pad)
+    model_select = panel(parent, "Whisper 模型", 0)
     model_select.columnconfigure(1, weight=1)
 
     var_model_path = tk.StringVar(value=config.get("whisper_model", ""))
-
-    def make_row(parent, row, label, var, browse_fn):
-        ttk.Label(parent, text=label, width=10, anchor="e").grid(
-            row=row, column=0, sticky="e", padx=(0, 6))
-        ttk.Entry(parent, textvariable=var, width=62).grid(
-            row=row, column=1, sticky="ew")
-        ttk.Button(parent, text="浏览…", command=browse_fn, width=7).grid(
-            row=row, column=2, padx=(6, 0))
 
     def browse_model():
         path = filedialog.askdirectory(title="选择模型")
@@ -912,31 +1133,22 @@ def whisper_gui(parent):
             config["whisper_model"] = path
             save_config(config)
 
-    make_row(model_select, 0, "模型地址", var_model_path, browse_model)
-    ttk.Label(model_select, text="请选择bin文件所在的地址",
-              foreground="gray").grid(row=1, column=1, sticky="w", pady=(0,4))
-    ttk.Label(model_select, text="模型下载", width=10, anchor="e").grid(
+    file_row(model_select, 0, "模型地址", var_model_path, browse_model)
+    ttk.Label(model_select, text="选择包含 model.bin 的文件夹",
+              foreground=MUTED).grid(row=1, column=1, sticky="w", pady=(0,4))
+    ttk.Label(model_select, text="模型下载", width=10, anchor="w").grid(
         row=2, column=0, sticky="e", padx=(0, 6))
-    link = tk.Label(model_select, text="faster-whisper模型", fg="#1a73e8",
-                    cursor="hand2", font=("微软雅黑", 9, "underline"))
+    link = tk.Label(model_select, text="faster-whisper 模型", bg="white", fg=LINK,
+                    cursor="hand2", font=(FONT, 9, "underline"))
     link.grid(row=2, column=1, sticky="w")
     link.bind("<Button-1>", lambda e: webbrowser.open("https://huggingface.co/Systran"))
 
     #输入文件
-    frame_input = ttk.LabelFrame(parent, text="输入文件", padding=10)
-    frame_input.grid(row=1, column=0, sticky="ew", **pad)
+    frame_input = panel(parent, "输入文件", 1)
     frame_input.columnconfigure(1, weight=1)
 
     var_audio_path = tk.StringVar()
     var_output = tk.StringVar()
-
-    def make_row2(parent, row, label, var, browse_fn):
-        ttk.Label(parent, text=label, width=10, anchor="e").grid(
-            row=row, column=0, sticky="e", padx=(0, 6))
-        ttk.Entry(parent, textvariable=var, width=62).grid(
-            row=row, column=1, sticky="ew")
-        ttk.Button(parent, text="浏览…", command=browse_fn, width=7).grid(
-            row=row, column=2, padx=(6, 0))
 
     def browse_audio():
         path = filedialog.askopenfilename(
@@ -958,12 +1170,11 @@ def whisper_gui(parent):
         if path:
             var_output.set(path)
 
-    make_row2(frame_input, 0, "音频/视频", var_audio_path, browse_audio)
-    make_row2(frame_input, 1, "输出路径",  var_output, browse_output)
+    file_row(frame_input, 0, "音频/视频", var_audio_path, browse_audio)
+    file_row(frame_input, 1, "输出路径",  var_output, browse_output)
 
     #转录参数
-    frame_param = ttk.LabelFrame(parent, text="转录参数", padding=10)
-    frame_param.grid(row=2, column=0, sticky="ew", **pad)
+    frame_param = panel(parent, "转录参数", 2)
 
 
     ttk.Label(frame_param, text="引擎:").grid(row=0, column=0, sticky="e", padx=(0, 4))
@@ -1003,39 +1214,12 @@ def whisper_gui(parent):
     ).grid(row=1, column=3, sticky="w", padx=(0, 20))
 
     var_vad = tk.BooleanVar(value=config.get("whisper_vad", True))
-    ttk.Checkbutton(frame_param, text="启用 VAD（语音活动检测，减少幻觉）",
+    ttk.Checkbutton(frame_param, text="启用语音活动检测 (VAD)，跳过静音片段",
                     variable=var_vad).grid(
         row=2, column=0, columnspan=6, sticky="w", pady=(8, 0))
-    ttk.Label(frame_param, text="这里只提供基本的参数选择",
-              foreground="gray").grid(row=3, column=0, columnspan=6,sticky="w")
     #运行日志
-    frame_log = ttk.LabelFrame(parent, text="运行日志", padding=10)
-    frame_log.grid(row=3, column=0, sticky="nsew", **pad)
-    frame_log.columnconfigure(0, weight=1)
-    frame_log.rowconfigure(0, weight=1)
+    _, append_log = log_panel(parent, 3)
 
-    log_text = tk.Text(
-        frame_log, width=82, height=12, wrap="word",
-        bg="#1e1e1e", fg="#d4d4d4",
-        font=("Consolas", 9), state="disabled"
-    )
-    log_scrollbar = ttk.Scrollbar(frame_log, orient="vertical", command=log_text.yview)
-    log_text.configure(yscrollcommand=log_scrollbar.set)
-    log_text.grid(row=0, column=0, sticky="nsew")
-    log_scrollbar.grid(row=0, column=1, sticky="ns")
-
-    def append_log(msg):
-        parent.after(0, _append_log, msg)
-
-    def _append_log(msg):
-        log_text.configure(state="normal")
-        log_text.insert("end", msg + "\n")
-        log_text.see("end")
-        log_text.configure(state="disabled")
-
-    #开始按钮
-    btn_run = ttk.Button(parent, text="▶  开始转录")
-    btn_run.grid(row=4, column=0, pady=10)
 
     def save_whisper_config():
         config["whisper_engine"]       = var_engine.get()
@@ -1098,7 +1282,7 @@ def whisper_gui(parent):
         threading.Thread(target=task, daemon=True).start()
 
     def on_done(success, out_path):
-        btn_run.configure(state="normal", text="▶  开始转录")
+        btn_run.configure(state="normal", text="开始转录")
         if success:
             if messagebox.askyesno("完成", f"转录完成！\n\n{out_path}\n\n是否打开所在文件夹？"):
                 os.startfile(os.path.dirname(os.path.abspath(out_path)))
@@ -1107,29 +1291,36 @@ def whisper_gui(parent):
 
     btn_run.configure(command=start)
 
-def gui():
+
+def toolbox_gui(parent, _button):
+    tool_grid(parent, [
+        ("提取字幕文本", "从 ASS 或 SSA 字幕导出纯文本。", "开始提取", assExtract_gui),
+        ("字幕断句", "重新整理 YouTube 字幕文本中的断行。", "开始转换", txtTransform_gui),
+        ("提取时间戳", "从 ASS 字幕提取时间点，支持复制结果。", "开始提取", timestamps_gui),
+        ("获取 Cookie", "登录所选站点后保存文件，请妥善保管。", "获取 Cookie", cookiesGain_gui),
+    ])
+
+
+def create_window():
     root = tk.Tk()
-    root.title("自用工具整合")
+    root.title("ClipBox · 视频与字幕工具")
     icon_path = os.path.join(get_resource_dir(), "icon.ico")
     if os.path.exists(icon_path):
         root.iconbitmap(icon_path)
-    notebook = ttk.Notebook(root)
-    notebook.pack(fill="both", expand=True)
-    tab1 = ttk.Frame(notebook)
-    tab2 = ttk.Frame(notebook)
-    tab3 = ttk.Frame(notebook)
-    tab4 = ttk.Frame(notebook)
+    app = Workspace(root, os.path.join(get_resource_dir(), "clipbox-logo.png"))
+    app.add("视频工具", "\ue8b3", "字幕烧录", "将 ASS、SSA 或 SRT 字幕嵌入视频画面。",
+            "开始烧录", addSubtitle_gui)
+    app.add(None, "\ue896", "视频下载", "支持 YouTube 和哔哩哔哩。起止时间全为 0 时下载完整视频。",
+            "开始下载", ytDownload_gui)
+    app.add(None, "\ue720", "语音转录", "使用本地 Whisper 模型将音频或视频转为 SRT 字幕。",
+            "开始转录", whisper_gui)
+    app.add("更多工具", "\ue80a", "工具箱", "提取字幕、整理文本或获取下载所需的 Cookie。",
+            None, toolbox_gui)
+    app.fit_window()
+    app.show(0)
+    root.deiconify()
+    return app
 
-    notebook.add(tab1, text="字幕烧录工具")
-    notebook.add(tab2, text="视频下载工具")
-    notebook.add(tab3, text="whisper工具")
-    notebook.add(tab4, text="一些小工具")
 
-    addSubtitle_gui(tab1)
-    ytDownload_gui(tab2)
-    whisper_gui(tab3)
-    assExtract_gui(ttk.LabelFrame(tab4, text="ASS转TXT（只保留字幕没有时间戳）", padding=10))
-    txtTransform_gui(ttk.LabelFrame(tab4, text="油管字幕断句（用于字幕乱断时）", padding=10))
-    timestamps_gui(ttk.LabelFrame(tab4, text="时间戳提取(用于whisper手打时间戳，适合先轴后翻）", padding=10))
-    cookiesGain_gui(ttk.LabelFrame(tab4, text="Cookie获取", padding=10))
-    root.mainloop()
+def gui():
+    create_window().root.mainloop()

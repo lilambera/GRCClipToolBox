@@ -21,6 +21,7 @@ for label, path in (
 datas = [
     (os.path.join(spec_dir, "config.json"), "."),
     (os.path.join(spec_dir, "icon.ico"), "."),
+    (os.path.join(spec_dir, "clipbox-logo.png"), "."),
     (ffmpeg_dir, "ffmpeg"),
     (deno_dir, "deno"),
 ]
